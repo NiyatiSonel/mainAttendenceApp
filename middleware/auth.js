@@ -10,7 +10,10 @@ const verifyAdminToken = (req, res, next) => {
   }
 
   jwt.verify(token, process.env.JWT_SECRET, (err, decoded) => {
-    if (err || decoded.role !== 'admin') {
+    if (err) {
+      return res.status(401).json({ error: 'Invalid or expired token' });
+    }
+    if (!decoded || decoded.role !== 'admin') {
       return res.status(403).json({ error: 'Access denied: Admin authorization required' });
     }
     req.admin = decoded;
@@ -28,7 +31,10 @@ const verifyTeacherToken = (req, res, next) => {
   }
 
   jwt.verify(token, process.env.JWT_SECRET, (err, decoded) => {
-    if (err || decoded.role !== 'teacher') {
+    if (err) {
+      return res.status(401).json({ error: 'Invalid or expired token' });
+    }
+    if (!decoded || decoded.role !== 'teacher') {
       return res.status(403).json({ error: 'Access denied: Teacher authorization required' });
     }
     req.teacher = decoded;
@@ -40,6 +46,10 @@ const verifyTeacherToken = (req, res, next) => {
 // Verify ESP32 Device API Key
 // -------------------------------------------------------------
 const verifyDeviceApiKey = (req, res, next) => {
+  if (!process.env.DEVICE_API_KEY) {
+    return res.status(500).json({ error: 'Server misconfiguration: DEVICE_API_KEY is not set' });
+  }
+
   const apiKey = req.headers['x-api-key'];
 
   if (!apiKey) {

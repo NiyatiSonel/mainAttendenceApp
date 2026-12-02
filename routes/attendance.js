@@ -8,7 +8,8 @@ const db = require('../db');
 const {
   verifyDeviceApiKey
 } = require('../middleware/auth');
-const { autoCloseExpiredSessions } = require('../utils/sessionHelper');
+const { autoCloseExpiredSessions, resolveDeviceId, getLiveSessions } = require('../utils/sessionHelper');
+const { parsePositiveInt, insertWithSeqRecovery } = require('../utils/dbHelper');
 
 // =============================================================
 // MARK ATTENDANCE FROM ESP32
@@ -18,9 +19,10 @@ router.post('/mark', verifyDeviceApiKey, async (req, res) => {
   const { fingerprintId } = req.body;
 
   // 1. Validate fingerprint ID
-  if (!fingerprintId) {
+  const studentId = parsePositiveInt(fingerprintId);
+  if (!studentId) {
     return res.status(400).json({
-      error: 'Fingerprint ID is required'
+      error: 'Valid numeric fingerprintId is required'
     });
   }
 
@@ -28,31 +30,35 @@ router.post('/mark', verifyDeviceApiKey, async (req, res) => {
     // Auto-close any expired sessions
     await autoCloseExpiredSessions();
 
-    // 2. Find currently active attendance session
-    const { data: session, error: sessionErr } = await db
-      .from('SESSIONS')
-      .select('session_ID, sub_ID, device_ID, end_time')
-      .eq('status', 1)
-      .order('session_ID', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    // Resolve optional device filter (for multi-device classroom isolation)
+    const { deviceId: targetDeviceId, invalid, notFound } = await resolveDeviceId(req);
+    if (invalid) {
+      return res.status(400).json({ error: 'Invalid deviceId' });
+    }
+    if (notFound) {
+      return res.status(404).json({ error: 'Device not registered' });
+    }
 
-    if (sessionErr) throw sessionErr;
+    // 2. Find currently live attendance session (status = 1, start_time <= now < end_time)
+    const liveSessions = await getLiveSessions(targetDeviceId);
 
-    if (!session || (session.end_time && new Date(session.end_time) <= new Date())) {
-      if (session) {
-        await db.from('SESSIONS').update({ status: 0 }).eq('session_ID', session.session_ID);
-      }
+    if (liveSessions.length === 0) {
       return res.status(404).json({
         status: 'no_active_session',
-        error: 'No active attendance session found or session has expired'
+        error: 'No active attendance session found or session has not started / has expired'
       });
     }
 
-    // 3. Mapping: fingerprint ID -> Student ID
-    const studentId = parseInt(fingerprintId, 10);
+    if (targetDeviceId === null && liveSessions.length > 1) {
+      return res.status(409).json({
+        status: 'ambiguous_session',
+        error: 'Multiple live sessions are active across different devices. Please include deviceId or macAddress.'
+      });
+    }
 
-    // 4. Find student
+    const session = liveSessions[0];
+
+    // 3. Find student
     const { data: student, error: studentErr } = await db
       .from('STUDENTS')
       .select('stu_ID, name, roll_no')
@@ -68,12 +74,35 @@ router.post('/mark', verifyDeviceApiKey, async (req, res) => {
       });
     }
 
+    // 4. Verify student is enrolled in this session's subject
+    const { data: enrollment, error: enrollErr } = await db
+      .from('ENROLLMENTS')
+      .select('enroll_ID')
+      .eq('stu_ID', student.stu_ID)
+      .eq('sub_ID', session.sub_ID)
+      .limit(1)
+      .maybeSingle();
+
+    if (enrollErr) throw enrollErr;
+
+    if (!enrollment) {
+      return res.status(403).json({
+        status: 'not_enrolled',
+        studentId: student.stu_ID,
+        studentName: student.name,
+        rollNo: student.roll_no,
+        sessionId: session.session_ID,
+        error: 'Student is not enrolled in this subject'
+      });
+    }
+
     // 5. Check whether attendance is already marked
     const { data: existingAttendance, error: existErr } = await db
       .from('ATTENDANCE')
       .select('status')
       .eq('session_ID', session.session_ID)
       .eq('stu_ID', student.stu_ID)
+      .limit(1)
       .maybeSingle();
 
     if (existErr) throw existErr;
@@ -89,41 +118,12 @@ router.post('/mark', verifyDeviceApiKey, async (req, res) => {
     }
 
     // 6. Insert attendance
-    let insertResult = await db
-      .from('ATTENDANCE')
-      .insert({
-        session_ID: session.session_ID,
-        stu_ID: student.stu_ID,
-        time_stamp: new Date().toISOString(),
-        status: 'Present'
-      });
-
-    let insertErr = insertResult.error;
-
-    // Self-healing fallback if database sequence is out of sync (ATTENDANCE_pkey collision)
-    if (insertErr && (insertErr.code === '23505' || insertErr.message?.includes('ATTENDANCE_pkey'))) {
-      console.warn('[ATTENDANCE] Sequence out of sync (ATTENDANCE_pkey). Recovering next ID...');
-      const { data: maxRow } = await db
-        .from('ATTENDANCE')
-        .select('attend_ID')
-        .order('attend_ID', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      const nextAttendId = (maxRow?.attend_ID || 0) + 1;
-
-      const retryResult = await db
-        .from('ATTENDANCE')
-        .insert({
-          attend_ID: nextAttendId,
-          session_ID: session.session_ID,
-          stu_ID: student.stu_ID,
-          time_stamp: new Date().toISOString(),
-          status: 'Present'
-        });
-
-      insertErr = retryResult.error;
-    }
+    const { error: insertErr } = await insertWithSeqRecovery('ATTENDANCE', 'attend_ID', {
+      session_ID: session.session_ID,
+      stu_ID: student.stu_ID,
+      time_stamp: new Date().toISOString(),
+      status: 'Present'
+    });
 
     if (insertErr) throw insertErr;
 

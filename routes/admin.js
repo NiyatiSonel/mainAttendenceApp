@@ -8,7 +8,8 @@ const {
   verifyAdminToken,
   verifyDeviceApiKey
 } = require('../middleware/auth');
-const { autoCloseExpiredSessions } = require('../utils/sessionHelper');
+const { autoCloseExpiredSessions, resolveDeviceId, getLiveSessions } = require('../utils/sessionHelper');
+const { parsePositiveInt, insertWithSeqRecovery } = require('../utils/dbHelper');
 
 // Helper to decode hex strings (e.g. \x445341...) if columns were stored as BYTEA
 function decodeHexIfNeeded(str) {
@@ -22,68 +23,83 @@ function decodeHexIfNeeded(str) {
   return str;
 }
 
+// Helper to determine whether a student has a real enrolled fingerprint template
+function hasEnrolledFingerprint(biometricTemp) {
+  return Boolean(
+    biometricTemp &&
+    biometricTemp !== 'PENDING_ENROLLMENT' &&
+    biometricTemp !== 'ENROLLING' &&
+    String(biometricTemp).trim().length > 0
+  );
+}
+
 //------------------------------------------------------------
 // SUPER ADMIN CONFIGURATION
 //------------------------------------------------------------
+const rawSuperAdminId = process.env.SUPER_ADMIN_ID;
+const parsedSuperAdminId =
+  rawSuperAdminId !== undefined && rawSuperAdminId !== '' && !isNaN(Number(rawSuperAdminId))
+    ? Number(rawSuperAdminId)
+    : 0;
+
 const SUPER_ADMIN = {
-  id: Number(process.env.SUPER_ADMIN_ID) || 1,
+  id: parsedSuperAdminId,
   name: process.env.SUPER_ADMIN_NAME || 'Super Admin',
   email: process.env.SUPER_ADMIN_EMAIL || 'superadmin@attendance.com',
   password: process.env.SUPER_ADMIN_PASSWORD || 'admin123',
   is_super: true
 };
 
-let pendingEnrollmentCommand = null;
+/**
+ * Claims the next PENDING_ENROLLMENT student from Supabase if no attendance session is live.
+ * Transitions biometric_temp from PENDING_ENROLLMENT -> ENROLLING atomically so a failed/cancelled
+ * scan can still be cleared via /biometrics/cancel without prematurely wiping state.
+ */
+async function claimPendingEnrollment() {
+  await autoCloseExpiredSessions();
+  const liveSessions = await getLiveSessions();
+  if (liveSessions.length > 0) {
+    return null;
+  }
+
+  const { data: pendingStudent, error } = await db
+    .from('STUDENTS')
+    .select('stu_ID, roll_no')
+    .eq('biometric_temp', 'PENDING_ENROLLMENT')
+    .order('stu_ID', { ascending: true })
+    .limit(1)
+    .maybeSingle();
+
+  if (error) throw error;
+  if (!pendingStudent) return null;
+
+  const { data: claimed, error: claimErr } = await db
+    .from('STUDENTS')
+    .update({ biometric_temp: 'ENROLLING' })
+    .eq('stu_ID', pendingStudent.stu_ID)
+    .eq('biometric_temp', 'PENDING_ENROLLMENT')
+    .select('stu_ID, roll_no')
+    .maybeSingle();
+
+  if (claimErr) throw claimErr;
+  if (!claimed) return null;
+
+  return {
+    studentId: claimed.stu_ID,
+    rollNo: claimed.roll_no
+  };
+}
 
 // -------------------------------------------------------------
 // 10. GET PENDING ENROLLMENT COMMAND FOR ESP32
 // -------------------------------------------------------------
 router.get('/pending-enrollment', verifyDeviceApiKey, async (req, res) => {
   try {
-    // 0. Do not interrupt live attendance sessions with enrollment requests
-    const { data: activeSession } = await db
-      .from('SESSIONS')
-      .select('session_ID, end_time')
-      .eq('status', 1)
-      .limit(1)
-      .maybeSingle();
-
-    if (activeSession && (!activeSession.end_time || new Date(activeSession.end_time) > new Date())) {
-      return res.json({ enroll: false });
-    }
-
-    // 1. Check in-memory variable
-    let command = pendingEnrollmentCommand;
-    pendingEnrollmentCommand = null;
-
-    // 2. If no in-memory command, check Supabase for any student with PENDING_ENROLLMENT status
-    if (!command) {
-      const { data: pendingStudent, error } = await db
-        .from('STUDENTS')
-        .select('stu_ID, roll_no')
-        .eq('biometric_temp', 'PENDING_ENROLLMENT')
-        .limit(1)
-        .maybeSingle();
-
-      if (!error && pendingStudent) {
-        command = {
-          action: 'enroll',
-          studentId: pendingStudent.stu_ID,
-          rollNo: pendingStudent.roll_no
-        };
-      }
-    }
+    const command = await claimPendingEnrollment();
 
     if (!command) {
       return res.json({ enroll: false });
     }
-
-    // Clear PENDING_ENROLLMENT in database so this request is consumed once and doesn't loop endlessly
-    await db
-      .from('STUDENTS')
-      .update({ biometric_temp: '' })
-      .eq('stu_ID', command.studentId)
-      .eq('biometric_temp', 'PENDING_ENROLLMENT');
 
     console.log(`Sending enrollment request to ESP32 for student ID #${command.studentId}`);
 
@@ -98,27 +114,55 @@ router.get('/pending-enrollment', verifyDeviceApiKey, async (req, res) => {
   }
 });
 
+// Legacy hardware polling endpoint (mounted BEFORE verifyAdminToken so ESP32 can poll with x-api-key)
+router.get('/hardware/pending-command', verifyDeviceApiKey, async (req, res) => {
+  try {
+    const command = await claimPendingEnrollment();
+    if (!command) {
+      return res.json({ action: 'none' });
+    }
+    res.json({
+      action: 'enroll',
+      studentId: command.studentId,
+      rollNo: command.rollNo
+    });
+  } catch (err) {
+    console.error('Hardware pending command error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Endpoint to cancel / reset enrollment if ESP32 fails or times out
 router.post('/biometrics/cancel', verifyDeviceApiKey, async (req, res) => {
-  const { studentId } = req.body;
-  if (studentId) {
-    await db
+  const studentId = parsePositiveInt(req.body.studentId);
+  if (!studentId) {
+    return res.status(400).json({ error: 'Valid numeric studentId is required' });
+  }
+
+  try {
+    const { error } = await db
       .from('STUDENTS')
       .update({ biometric_temp: '' })
       .eq('stu_ID', studentId)
-      .eq('biometric_temp', 'PENDING_ENROLLMENT');
+      .in('biometric_temp', ['PENDING_ENROLLMENT', 'ENROLLING']);
+
+    if (error) throw error;
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Cancel enrollment error:', err.message);
+    res.status(500).json({ error: err.message });
   }
-  res.json({ success: true });
 });
 
 // -------------------------------------------------------------
 // ESP32 - RECEIVE FINGERPRINT TEMPLATE
 // -------------------------------------------------------------
 router.post('/biometrics/upload', verifyDeviceApiKey, async (req, res) => {
-  const { studentId, biometric_template } = req.body;
+  const studentId = parsePositiveInt(req.body.studentId);
+  const { biometric_template } = req.body;
 
   if (!studentId) {
-    return res.status(400).json({ error: 'Student ID is required' });
+    return res.status(400).json({ error: 'Valid numeric Student ID is required' });
   }
 
   if (!biometric_template) {
@@ -242,25 +286,21 @@ router.get('/pending-attendance', verifyDeviceApiKey, async (req, res) => {
     // Auto-close any expired sessions
     await autoCloseExpiredSessions();
 
-    const { data: session, error } = await db
-      .from('SESSIONS')
-      .select('session_ID, sub_ID, device_ID, end_time')
-      .eq('status', 1)
-      .order('session_ID', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (error) throw error;
-
-    if (!session) {
+    const { deviceId: targetDeviceId, invalid, notFound } = await resolveDeviceId(req);
+    if (invalid) {
+      return res.status(400).json({ error: 'Invalid deviceId' });
+    }
+    if (notFound) {
       return res.json({ attendance: false });
     }
 
-    if (session.end_time && new Date(session.end_time) <= new Date()) {
-      await db.from('SESSIONS').update({ status: 0 }).eq('session_ID', session.session_ID);
+    const liveSessions = await getLiveSessions(targetDeviceId);
+
+    if (liveSessions.length === 0) {
       return res.json({ attendance: false });
     }
 
+    const session = liveSessions[0];
     res.json({
       attendance: true,
       sessionId: session.session_ID,
@@ -282,24 +322,30 @@ router.get('/attendance-templates', verifyDeviceApiKey, async (req, res) => {
 
     const sessionId = parseInt(req.query.sessionId, 10);
 
-    if (!sessionId) {
-      return res.status(400).json({ error: 'Session ID is required' });
+    if (!req.query.sessionId || isNaN(sessionId) || sessionId <= 0) {
+      return res.status(400).json({ error: 'Valid Session ID is required' });
     }
 
     const { data: session, error: sessionErr } = await db
       .from('SESSIONS')
-      .select('session_ID, sub_ID, device_ID, end_time')
+      .select('session_ID, sub_ID, device_ID, start_time, end_time')
       .eq('session_ID', sessionId)
       .eq('status', 1)
       .maybeSingle();
 
     if (sessionErr) throw sessionErr;
 
-    if (!session || (session.end_time && new Date(session.end_time) <= new Date())) {
+    const now = new Date();
+    if (!session || (session.end_time && new Date(session.end_time) <= now)) {
       if (session) {
-        await db.from('SESSIONS').update({ status: 0 }).eq('session_ID', session.session_ID);
+        const { error: closeErr } = await db.from('SESSIONS').update({ status: 0 }).eq('session_ID', session.session_ID);
+        if (closeErr) throw closeErr;
       }
       return res.status(404).json({ error: 'Active attendance session not found or expired' });
+    }
+
+    if (session.start_time && new Date(session.start_time) > now) {
+      return res.status(404).json({ error: 'Attendance session has not started yet' });
     }
 
     // Get enrolled students
@@ -310,17 +356,19 @@ router.get('/attendance-templates', verifyDeviceApiKey, async (req, res) => {
 
     if (enrollErr) throw enrollErr;
 
-    const stuIds = (enrollments || []).map(e => e.stu_ID);
+    const stuIds = Array.from(new Set((enrollments || []).map(e => e.stu_ID).filter(Boolean)));
     let students = [];
 
     if (stuIds.length > 0) {
-      const { data: stuData } = await db
+      const { data: stuData, error: stuErr } = await db
         .from('STUDENTS')
         .select('stu_ID, roll_no, name, biometric_temp')
         .in('stu_ID', stuIds);
 
+      if (stuErr) throw stuErr;
+
       students = (stuData || [])
-        .filter(s => s && s.biometric_temp && s.biometric_temp !== 'PENDING_ENROLLMENT' && s.biometric_temp !== '')
+        .filter(s => s && hasEnrolledFingerprint(s.biometric_temp))
         .map(s => ({
           studentId: s.stu_ID,
           rollNo: s.roll_no,
@@ -366,6 +414,9 @@ router.get('/stats', async (req, res) => {
       db.from('DEVICES').select('*', { count: 'exact', head: true })
     ]);
 
+    const firstErr = students.error || teachers.error || subjects.error || devices.error;
+    if (firstErr) throw firstErr;
+
     res.json({
       totalStudents: students.count || 0,
       totalTeachers: teachers.count || 0,
@@ -403,11 +454,11 @@ router.post('/teachers', async (req, res) => {
 
   try {
     const hash = bcrypt.hashSync(password, 10);
-    const { data, error } = await db
-      .from('TEACHER')
-      .insert({ name: name.trim(), email: email.trim(), pass_hash: hash })
-      .select()
-      .single();
+    const { data, error } = await insertWithSeqRecovery('TEACHER', 'teacher_ID', {
+      name: name.trim(),
+      email: email.trim(),
+      pass_hash: hash
+    });
 
     if (error) throw error;
 
@@ -418,11 +469,27 @@ router.post('/teachers', async (req, res) => {
 });
 
 router.delete('/teachers/:id', async (req, res) => {
-  const teacherId = parseInt(req.params.id, 10);
+  const teacherId = parsePositiveInt(req.params.id);
+  if (!teacherId) {
+    return res.status(400).json({ error: 'Invalid teacher ID' });
+  }
+
   try {
-    await db.from('SUBJECT').update({ teacher_ID: null }).eq('teacher_ID', teacherId);
-    const { error } = await db.from('TEACHER').delete().eq('teacher_ID', teacherId);
+    const { error: unassignErr } = await db
+      .from('SUBJECT')
+      .update({ teacher_ID: null })
+      .eq('teacher_ID', teacherId);
+    if (unassignErr) throw unassignErr;
+
+    const { data, error } = await db
+      .from('TEACHER')
+      .delete()
+      .eq('teacher_ID', teacherId)
+      .select();
     if (error) throw error;
+    if (!data || data.length === 0) {
+      return res.status(404).json({ error: 'Teacher not found' });
+    }
     res.json({ message: 'Teacher deleted successfully' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -435,7 +502,10 @@ router.put('/teachers/:id/password', async (req, res) => {
     return res.status(403).json({ error: 'Only Super Administrator can directly edit teacher passwords.' });
   }
 
-  const teacherId = parseInt(req.params.id, 10);
+  const teacherId = parsePositiveInt(req.params.id);
+  if (!teacherId) {
+    return res.status(400).json({ error: 'Invalid teacher ID' });
+  }
   const { new_password } = req.body;
 
   if (!new_password || new_password.trim().length < 6) {
@@ -486,6 +556,9 @@ router.get('/subjects', async (req, res) => {
       db.from('SEMESTERS').select('semester_ID, semester_name')
     ]);
 
+    if (teachersRes.error) throw teachersRes.error;
+    if (semestersRes.error) throw semestersRes.error;
+
     const teacherMap = {};
     (teachersRes.data || []).forEach(t => { teacherMap[t.teacher_ID] = t.name; });
 
@@ -509,23 +582,28 @@ router.get('/subjects', async (req, res) => {
 router.post('/subjects', async (req, res) => {
   const { subject_name, teacher_id, semester_id } = req.body;
 
-  if (!subject_name) {
+  if (!subject_name || !subject_name.trim()) {
     return res.status(400).json({ error: 'Subject name is required' });
   }
 
-  const parsedTeacherId = teacher_id && String(teacher_id).trim() !== '' ? parseInt(teacher_id, 10) : null;
-  const parsedSemesterId = semester_id && String(semester_id).trim() !== '' ? parseInt(semester_id, 10) : null;
+  let parsedTeacherId = null;
+  if (teacher_id !== undefined && teacher_id !== null && String(teacher_id).trim() !== '') {
+    parsedTeacherId = parsePositiveInt(teacher_id);
+    if (!parsedTeacherId) return res.status(400).json({ error: 'Invalid teacher ID' });
+  }
+
+  let parsedSemesterId = null;
+  if (semester_id !== undefined && semester_id !== null && String(semester_id).trim() !== '') {
+    parsedSemesterId = parsePositiveInt(semester_id);
+    if (!parsedSemesterId) return res.status(400).json({ error: 'Invalid semester ID' });
+  }
 
   try {
-    const { data, error } = await db
-      .from('SUBJECT')
-      .insert({
-        subject_name: subject_name.trim(),
-        teacher_ID: parsedTeacherId,
-        semester_ID: parsedSemesterId
-      })
-      .select()
-      .single();
+    const { data, error } = await insertWithSeqRecovery('SUBJECT', 'sub_ID', {
+      subject_name: subject_name.trim(),
+      teacher_ID: parsedTeacherId,
+      semester_ID: parsedSemesterId
+    });
 
     if (error) throw error;
 
@@ -537,17 +615,31 @@ router.post('/subjects', async (req, res) => {
 });
 
 router.put('/subjects/:id', async (req, res) => {
-  const subId = parseInt(req.params.id, 10);
+  const subId = parsePositiveInt(req.params.id);
+  if (!subId) {
+    return res.status(400).json({ error: 'Invalid subject ID' });
+  }
+
   const { teacher_id } = req.body;
-  const parsedTeacherId = teacher_id && String(teacher_id).trim() !== '' ? parseInt(teacher_id, 10) : null;
+  let parsedTeacherId = null;
+  if (teacher_id !== undefined && teacher_id !== null && String(teacher_id).trim() !== '') {
+    parsedTeacherId = parsePositiveInt(teacher_id);
+    if (!parsedTeacherId) {
+      return res.status(400).json({ error: 'Invalid teacher ID' });
+    }
+  }
 
   try {
-    const { error } = await db
+    const { data, error } = await db
       .from('SUBJECT')
       .update({ teacher_ID: parsedTeacherId })
-      .eq('sub_ID', subId);
+      .eq('sub_ID', subId)
+      .select();
 
     if (error) throw error;
+    if (!data || data.length === 0) {
+      return res.status(404).json({ error: 'Subject not found' });
+    }
     res.json({ message: 'Subject assignment updated' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -587,21 +679,23 @@ router.post('/semesters', async (req, res) => {
     return res.status(400).json({ error: 'Semester name, start date, and end date are required' });
   }
 
-  if (new Date(start_date) >= new Date(end_date)) {
+  const startMs = Date.parse(start_date);
+  const endMs = Date.parse(end_date);
+  if (isNaN(startMs) || isNaN(endMs)) {
+    return res.status(400).json({ error: 'Invalid start date or end date format' });
+  }
+
+  if (startMs >= endMs) {
     return res.status(400).json({ error: 'End date must be after start date' });
   }
 
   try {
-    const { data, error } = await db
-      .from('SEMESTERS')
-      .insert({
-        semester_name: semester_name.trim(),
-        start_date,
-        end_date,
-        status: 1
-      })
-      .select()
-      .single();
+    const { data, error } = await insertWithSeqRecovery('SEMESTERS', 'semester_ID', {
+      semester_name: semester_name.trim(),
+      start_date,
+      end_date,
+      status: 1
+    });
 
     if (error) throw error;
 
@@ -628,7 +722,7 @@ router.get('/students', async (req, res) => {
       id: s.stu_ID,
       roll_no: s.roll_no,
       name: s.name,
-      has_fingerprint: (s.biometric_temp && s.biometric_temp !== 'PENDING_ENROLLMENT' && s.biometric_temp.length > 0) ? 1 : 0
+      has_fingerprint: hasEnrolledFingerprint(s.biometric_temp) ? 1 : 0
     })));
   } catch (err) {
     console.error('Fetch students error:', err.message);
@@ -643,47 +737,16 @@ router.post('/students', async (req, res) => {
     return res.status(400).json({ error: 'Both Roll Number and Student Name are required' });
   }
 
-  const templatePayload = biometric_template && biometric_template.trim() !== '' 
-    ? biometric_template 
+  const templatePayload = biometric_template && biometric_template.trim() !== ''
+    ? biometric_template
     : 'PENDING_ENROLLMENT';
 
   try {
-    let { data, error } = await db
-      .from('STUDENTS')
-      .insert({
-        roll_no: roll_no.trim(),
-        name: name.trim(),
-        biometric_temp: templatePayload
-      })
-      .select()
-      .single();
-
-    // Auto-recover if PostgreSQL sequence is desynchronized (STUDENTS_pkey collision)
-    if (error && (error.code === '23505' || error.message?.includes('STUDENTS_pkey'))) {
-      console.warn('[STUDENTS] Sequence collision (STUDENTS_pkey). Calculating next stu_ID manually...');
-      const { data: maxRow } = await db
-        .from('STUDENTS')
-        .select('stu_ID')
-        .order('stu_ID', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      const nextStuId = (maxRow?.stu_ID || 0) + 1;
-
-      const retryResult = await db
-        .from('STUDENTS')
-        .insert({
-          stu_ID: nextStuId,
-          roll_no: roll_no.trim(),
-          name: name.trim(),
-          biometric_temp: templatePayload
-        })
-        .select()
-        .single();
-
-      data = retryResult.data;
-      error = retryResult.error;
-    }
+    const { data, error } = await insertWithSeqRecovery('STUDENTS', 'stu_ID', {
+      roll_no: roll_no.trim(),
+      name: name.trim(),
+      biometric_temp: templatePayload
+    });
 
     if (error) throw error;
 
@@ -695,20 +758,27 @@ router.post('/students', async (req, res) => {
 });
 
 router.put('/students/:id/biometrics', async (req, res) => {
-  const stuId = parseInt(req.params.id, 10);
-  const { biometric_template } = req.body;
+  const stuId = parsePositiveInt(req.params.id);
+  if (!stuId) {
+    return res.status(400).json({ error: 'Invalid student ID' });
+  }
 
+  const { biometric_template } = req.body;
   if (!biometric_template) {
     return res.status(400).json({ error: 'Biometric template data is required' });
   }
 
   try {
-    const { error } = await db
+    const { data, error } = await db
       .from('STUDENTS')
       .update({ biometric_temp: biometric_template })
-      .eq('stu_ID', stuId);
+      .eq('stu_ID', stuId)
+      .select();
 
     if (error) throw error;
+    if (!data || data.length === 0) {
+      return res.status(404).json({ error: 'Student not found' });
+    }
     res.json({ message: 'Fingerprint enrolled successfully' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -732,6 +802,9 @@ router.get('/enrollments', async (req, res) => {
       db.from('SUBJECT').select('sub_ID, subject_name')
     ]);
 
+    if (studentsRes.error) throw studentsRes.error;
+    if (subjectsRes.error) throw subjectsRes.error;
+
     const stuMap = {};
     (studentsRes.data || []).forEach(s => { stuMap[s.stu_ID] = s; });
 
@@ -752,20 +825,38 @@ router.get('/enrollments', async (req, res) => {
 });
 
 router.post('/enrollments', async (req, res) => {
-  const { student_id, subject_id } = req.body;
-  if (!student_id || !subject_id) {
-    return res.status(400).json({ error: 'Select both a student and a subject' });
+  const stuId = parsePositiveInt(req.body.student_id);
+  const subId = parsePositiveInt(req.body.subject_id);
+  if (!stuId || !subId) {
+    return res.status(400).json({ error: 'Select both a valid student and a valid subject' });
   }
 
   try {
-    const { data, error } = await db
-      .from('ENROLLMENTS')
-      .insert({
-        stu_ID: parseInt(student_id, 10),
-        sub_ID: parseInt(subject_id, 10)
-      })
-      .select()
-      .single();
+    // Verify student and subject exist, and prevent duplicate enrollment
+    const [stuRes, subRes, dupRes] = await Promise.all([
+      db.from('STUDENTS').select('stu_ID').eq('stu_ID', stuId).maybeSingle(),
+      db.from('SUBJECT').select('sub_ID').eq('sub_ID', subId).maybeSingle(),
+      db.from('ENROLLMENTS').select('enroll_ID').eq('stu_ID', stuId).eq('sub_ID', subId).limit(1).maybeSingle()
+    ]);
+
+    if (stuRes.error) throw stuRes.error;
+    if (subRes.error) throw subRes.error;
+    if (dupRes.error) throw dupRes.error;
+
+    if (!stuRes.data) {
+      return res.status(404).json({ error: 'Selected student not found' });
+    }
+    if (!subRes.data) {
+      return res.status(404).json({ error: 'Selected subject not found' });
+    }
+    if (dupRes.data) {
+      return res.status(409).json({ error: 'Student is already enrolled in this subject' });
+    }
+
+    const { data, error } = await insertWithSeqRecovery('ENROLLMENTS', 'enroll_ID', {
+      stu_ID: stuId,
+      sub_ID: subId
+    });
 
     if (error) throw error;
 
@@ -776,10 +867,21 @@ router.post('/enrollments', async (req, res) => {
 });
 
 router.delete('/enrollments/:id', async (req, res) => {
-  const enrollId = parseInt(req.params.id, 10);
+  const enrollId = parsePositiveInt(req.params.id);
+  if (!enrollId) {
+    return res.status(400).json({ error: 'Invalid enrollment ID' });
+  }
+
   try {
-    const { error } = await db.from('ENROLLMENTS').delete().eq('enroll_ID', enrollId);
+    const { data, error } = await db
+      .from('ENROLLMENTS')
+      .delete()
+      .eq('enroll_ID', enrollId)
+      .select();
     if (error) throw error;
+    if (!data || data.length === 0) {
+      return res.status(404).json({ error: 'Enrollment not found' });
+    }
     res.json({ message: 'Enrollment removed successfully' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -810,19 +912,22 @@ router.get('/devices', async (req, res) => {
 
 router.post('/devices', async (req, res) => {
   const { mac_address, auth_token, status } = req.body;
-  if (!mac_address) {
+  if (!mac_address || !mac_address.trim()) {
     return res.status(400).json({ error: 'MAC address is required' });
   }
 
   const deviceStatus = status !== undefined && status !== '' ? parseInt(status, 10) : 1;
+  if (isNaN(deviceStatus)) {
+    return res.status(400).json({ error: 'Invalid device status' });
+  }
   const token = auth_token || `TOKEN_${Date.now()}`;
 
   try {
-    const { data, error } = await db
-      .from('DEVICES')
-      .insert({ mac_address, auth_token: token, status: deviceStatus })
-      .select()
-      .single();
+    const { data, error } = await insertWithSeqRecovery('DEVICES', 'device_ID', {
+      mac_address: mac_address.trim(),
+      auth_token: token,
+      status: deviceStatus
+    });
 
     if (error) throw error;
 
@@ -837,18 +942,14 @@ router.post('/devices', async (req, res) => {
 // -------------------------------------------------------------
 router.get('/admins', async (req, res) => {
   try {
-    let dbAdmins = [];
-    try {
-      const { data, error } = await db
-        .from('ADMIN')
-        .select('admin_ID, name, email')
-        .neq('email', SUPER_ADMIN.email);
-      if (!error && data) dbAdmins = data;
-    } catch (e) {
-      dbAdmins = [];
-    }
+    const { data: dbAdmins, error } = await db
+      .from('ADMIN')
+      .select('admin_ID, name, email')
+      .neq('email', SUPER_ADMIN.email);
 
-    const formattedDbAdmins = dbAdmins.map(a => ({
+    if (error) throw error;
+
+    const formattedDbAdmins = (dbAdmins || []).map(a => ({
       id: a.admin_ID,
       name: a.name,
       email: a.email,
@@ -880,11 +981,11 @@ router.post('/admins', async (req, res) => {
 
   try {
     const hash = bcrypt.hashSync(password, 10);
-    const { data, error } = await db
-      .from('ADMIN')
-      .insert({ name, email, pass_hash: hash })
-      .select()
-      .single();
+    const { data, error } = await insertWithSeqRecovery('ADMIN', 'admin_ID', {
+      name: name.trim(),
+      email: email.trim(),
+      pass_hash: hash
+    });
 
     if (error) throw error;
 
@@ -895,7 +996,10 @@ router.post('/admins', async (req, res) => {
 });
 
 router.delete('/admins/:id', async (req, res) => {
-  const targetId = parseInt(req.params.id, 10);
+  const targetId = parsePositiveInt(req.params.id);
+  if (!targetId) {
+    return res.status(400).json({ error: 'Invalid admin ID' });
+  }
 
   if (!req.admin.isSuper && req.admin.id === targetId) {
     return res.status(400).json({ error: 'You cannot delete your own active administrator account.' });
@@ -926,8 +1030,12 @@ router.put('/admins/:id/password', async (req, res) => {
     return res.status(403).json({ error: 'Only Super Administrator can directly edit administrator passwords.' });
   }
 
-  const targetId = parseInt(req.params.id, 10);
-  if (targetId === 0) {
+  const rawId = String(req.params.id || '').trim();
+  if (!/^\d+$/.test(rawId)) {
+    return res.status(400).json({ error: 'Invalid admin ID' });
+  }
+  const targetId = parseInt(rawId, 10);
+  if (targetId === 0 || targetId === SUPER_ADMIN.id) {
     return res.status(400).json({ error: 'Super Admin password is configured via server environment variables.' });
   }
 
@@ -967,13 +1075,15 @@ router.put('/admins/:id/password', async (req, res) => {
 // 9. TRIGGER FINGERPRINT ENROLLMENT (BRIDGE)
 // -------------------------------------------------------------
 router.post('/students/:id/trigger-enroll', async (req, res) => {
-  const stuId = parseInt(req.params.id, 10);
-  const { roll_no } = req.body;
+  const stuId = parsePositiveInt(req.params.id);
+  if (!stuId) {
+    return res.status(400).json({ error: 'Invalid student ID' });
+  }
 
   try {
     const { data: student, error } = await db
       .from('STUDENTS')
-      .select('*')
+      .select('stu_ID, roll_no')
       .eq('stu_ID', stuId)
       .maybeSingle();
 
@@ -983,29 +1093,18 @@ router.post('/students/:id/trigger-enroll', async (req, res) => {
     }
 
     // Update student to PENDING_ENROLLMENT in database so request is persisted across Vercel instances
-    await db
+    const { error: updateErr } = await db
       .from('STUDENTS')
       .update({ biometric_temp: 'PENDING_ENROLLMENT' })
       .eq('stu_ID', stuId);
 
-    pendingEnrollmentCommand = {
-      action: 'enroll',
-      studentId: stuId,
-      rollNo: roll_no || student.roll_no,
-      timestamp: Date.now()
-    };
+    if (updateErr) throw updateErr;
 
     console.log(`Enrollment request created for student ID #${stuId}`);
     res.json({ message: `Enrollment request created for student ID #${stuId}.` });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
-});
-
-router.get('/hardware/pending-command', (req, res) => {
-  const cmd = pendingEnrollmentCommand;
-  pendingEnrollmentCommand = null;
-  res.json(cmd || { action: 'none' });
 });
 
 module.exports = router;

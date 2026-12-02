@@ -5,6 +5,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { verifyTeacherToken } = require('../middleware/teacherAuth');
 const { autoCloseExpiredSessions } = require('../utils/sessionHelper');
+const { parsePositiveInt, insertWithSeqRecovery } = require('../utils/dbHelper');
 
 // Helper to decode hex strings (e.g. \x445341...) if columns were stored as BYTEA
 function decodeHexIfNeeded(str) {
@@ -135,9 +136,15 @@ router.get('/profile', async (req, res) => {
 // -------------------------------------------------------------
 router.get('/subjects/:subId/students', async (req, res) => {
   const teacherId = req.teacher.id;
-  const subId = parseInt(req.params.subId, 10);
+  const subId = parsePositiveInt(req.params.subId);
+
+  if (!subId) {
+    return res.status(400).json({ error: 'Invalid subject ID' });
+  }
 
   try {
+    await autoCloseExpiredSessions();
+
     const { data: subject, error: subErr } = await db
       .from('SUBJECT')
       .select('sub_ID, subject_name')
@@ -163,16 +170,28 @@ router.get('/subjects/:subId/students', async (req, res) => {
     const totalSessions = completedSessions.length;
     const sessionIds = completedSessions.map(s => s.session_ID);
 
-    // 2. Get enrolled students
+    // 2. Get enrolled students (fetched separately to avoid PostgREST FK join dependency)
     const { data: enrollments, error: enrollErr } = await db
       .from('ENROLLMENTS')
-      .select('stu_ID, STUDENTS(stu_ID, roll_no, name, biometric_temp)')
+      .select('stu_ID')
       .eq('sub_ID', subId);
 
     if (enrollErr) throw enrollErr;
 
-    // 3. Get attendance for completed sessions
-    const attendedMap = {};
+    const enrolledStuIds = Array.from(new Set((enrollments || []).map(e => e.stu_ID).filter(Boolean)));
+    let enrolledStudents = [];
+    if (enrolledStuIds.length > 0) {
+      const { data: stuRows, error: stuErr } = await db
+        .from('STUDENTS')
+        .select('stu_ID, roll_no, name, biometric_temp')
+        .in('stu_ID', enrolledStuIds);
+
+      if (stuErr) throw stuErr;
+      enrolledStudents = stuRows || [];
+    }
+
+    // 3. Get attendance for completed sessions (deduplicate per student+session)
+    const attendedSessionsMap = {};
     if (sessionIds.length > 0) {
       const { data: attRecords, error: attErr } = await db
         .from('ATTENDANCE')
@@ -183,19 +202,20 @@ router.get('/subjects/:subId/students', async (req, res) => {
       if (attErr) throw attErr;
 
       (attRecords || []).forEach(a => {
-        attendedMap[a.stu_ID] = (attendedMap[a.stu_ID] || 0) + 1;
+        if (!attendedSessionsMap[a.stu_ID]) {
+          attendedSessionsMap[a.stu_ID] = new Set();
+        }
+        attendedSessionsMap[a.stu_ID].add(a.session_ID);
       });
     }
 
     // 4. Format students report
-    const students = (enrollments || [])
-      .map(e => e.STUDENTS)
-      .filter(Boolean)
+    const students = enrolledStudents
       .map(s => {
-        const attended = attendedMap[s.stu_ID] || 0;
+        const attended = attendedSessionsMap[s.stu_ID]?.size || 0;
         const absent = Math.max(0, totalSessions - attended);
         const percentage = totalSessions > 0 ? Number(((attended / totalSessions) * 100).toFixed(1)) : 0;
-        const hasFingerprint = (s.biometric_temp && s.biometric_temp !== 'PENDING_ENROLLMENT' && s.biometric_temp.length > 0) ? 1 : 0;
+        const hasFingerprint = (s.biometric_temp && s.biometric_temp !== 'PENDING_ENROLLMENT' && s.biometric_temp !== 'ENROLLING' && String(s.biometric_temp).trim().length > 0) ? 1 : 0;
 
         return {
           id: s.stu_ID,
@@ -228,10 +248,16 @@ router.get('/subjects/:subId/students', async (req, res) => {
 // -------------------------------------------------------------
 router.get('/subjects/:subId/students/:studentId/report', async (req, res) => {
   const teacherId = req.teacher.id;
-  const subId = parseInt(req.params.subId, 10);
-  const studentId = parseInt(req.params.studentId, 10);
+  const subId = parsePositiveInt(req.params.subId);
+  const studentId = parsePositiveInt(req.params.studentId);
+
+  if (!subId || !studentId) {
+    return res.status(400).json({ error: 'Invalid subject or student ID' });
+  }
 
   try {
+    await autoCloseExpiredSessions();
+
     // 1. Verify subject belongs to this teacher
     const { data: subject, error: subErr } = await db
       .from('SUBJECT')
@@ -245,24 +271,28 @@ router.get('/subjects/:subId/students/:studentId/report', async (req, res) => {
       return res.status(403).json({ error: 'Subject not found or unauthorized' });
     }
 
-    // 2. Find student
-    const { data: student, error: stuErr } = await db
-      .from('STUDENTS')
-      .select('stu_ID, roll_no, name')
-      .eq('stu_ID', studentId)
-      .maybeSingle();
+    // 2. Verify student exists and is enrolled in this subject
+    const [{ data: student, error: stuErr }, { data: enrollment, error: enrollErr }] = await Promise.all([
+      db.from('STUDENTS').select('stu_ID, roll_no, name').eq('stu_ID', studentId).maybeSingle(),
+      db.from('ENROLLMENTS').select('enroll_ID').eq('sub_ID', subId).eq('stu_ID', studentId).limit(1).maybeSingle()
+    ]);
 
     if (stuErr) throw stuErr;
+    if (enrollErr) throw enrollErr;
     if (!student) {
       return res.status(404).json({ error: 'Student not found' });
     }
+    if (!enrollment) {
+      return res.status(404).json({ error: 'Student is not enrolled in this subject' });
+    }
 
-    // 3. Get all sessions for this subject
+    // 3. Get completed sessions for this subject
     const { data: sessions, error: sessErr } = await db
       .from('SESSIONS')
       .select('session_ID, start_time, end_time')
       .eq('teacher_ID', teacherId)
       .eq('sub_ID', subId)
+      .eq('status', 0)
       .order('start_time', { ascending: true });
 
     if (sessErr) throw sessErr;
@@ -336,9 +366,15 @@ router.get('/subjects/:subId/students/:studentId/report', async (req, res) => {
 // -------------------------------------------------------------
 router.get('/subjects/:subId/report', async (req, res) => {
   const teacherId = req.teacher.id;
-  const subId = parseInt(req.params.subId, 10);
+  const subId = parsePositiveInt(req.params.subId);
+
+  if (!subId) {
+    return res.status(400).json({ error: 'Invalid subject ID' });
+  }
 
   try {
+    await autoCloseExpiredSessions();
+
     // 1. Verify subject belongs to teacher
     const { data: subject, error: subErr } = await db
       .from('SUBJECT')
@@ -355,32 +391,46 @@ router.get('/subjects/:subId/report', async (req, res) => {
     // Fetch teacher & semester details separately (no PostgREST FK dependency)
     const [teacherRes, semRes] = await Promise.all([
       db.from('TEACHER').select('name').eq('teacher_ID', teacherId).maybeSingle(),
-      subject.semester_ID ? db.from('SEMESTERS').select('semester_name').eq('semester_ID', subject.semester_ID).maybeSingle() : Promise.resolve({ data: null })
+      subject.semester_ID ? db.from('SEMESTERS').select('semester_name').eq('semester_ID', subject.semester_ID).maybeSingle() : Promise.resolve({ data: null, error: null })
     ]);
+
+    if (teacherRes.error) throw teacherRes.error;
+    if (semRes.error) throw semRes.error;
 
     const teacherName = teacherRes.data?.name || 'Unassigned';
     const semesterName = decodeHexIfNeeded(semRes.data?.semester_name) || 'Unassigned';
 
-    // 2. Get all sessions for this subject
+    // 2. Get completed sessions for this subject
     const { data: sessions, error: sessErr } = await db
       .from('SESSIONS')
       .select('session_ID, start_time, end_time')
       .eq('teacher_ID', teacherId)
       .eq('sub_ID', subId)
+      .eq('status', 0)
       .order('start_time', { ascending: true });
 
     if (sessErr) throw sessErr;
     const sessionList = sessions || [];
 
-    // 3. Get all students enrolled
+    // 3. Get all students enrolled (fetched separately to avoid PostgREST FK join dependency)
     const { data: enrollments, error: enrollErr } = await db
       .from('ENROLLMENTS')
-      .select('stu_ID, STUDENTS(stu_ID, roll_no, name)')
+      .select('stu_ID')
       .eq('sub_ID', subId);
 
     if (enrollErr) throw enrollErr;
 
-    const students = (enrollments || []).map(e => e.STUDENTS).filter(Boolean);
+    const enrolledStuIds = Array.from(new Set((enrollments || []).map(e => e.stu_ID).filter(Boolean)));
+    let students = [];
+    if (enrolledStuIds.length > 0) {
+      const { data: stuRows, error: stuErr } = await db
+        .from('STUDENTS')
+        .select('stu_ID, roll_no, name')
+        .in('stu_ID', enrolledStuIds);
+
+      if (stuErr) throw stuErr;
+      students = stuRows || [];
+    }
 
     // 4. Get attendance records for sessions
     const sessionIds = sessionList.map(s => s.session_ID);
@@ -463,15 +513,41 @@ router.post('/sessions/start', async (req, res) => {
   const teacherId = req.teacher.id;
   const { device_id, subject_id, start_time, end_time } = req.body;
 
-  if (!device_id) {
-    return res.status(400).json({ error: 'Device selection is required' });
+  const parsedDeviceId = parseInt(device_id, 10);
+  if (!device_id || isNaN(parsedDeviceId) || parsedDeviceId <= 0) {
+    return res.status(400).json({ error: 'Valid device selection is required' });
+  }
+
+  const parsedSubjectId = parseInt(subject_id, 10);
+  if (!subject_id || isNaN(parsedSubjectId) || parsedSubjectId <= 0) {
+    return res.status(400).json({ error: 'Valid subject selection is required' });
+  }
+
+  if (!start_time || !end_time) {
+    return res.status(400).json({ error: 'Start time and end time are required' });
+  }
+
+  const sessionStart = new Date(start_time);
+  const sessionEnd = new Date(end_time);
+  if (isNaN(sessionStart.getTime()) || isNaN(sessionEnd.getTime())) {
+    return res.status(400).json({ error: 'Invalid start time or end time format' });
+  }
+
+  if (sessionEnd <= sessionStart) {
+    return res.status(400).json({ error: 'End time must be after start time' });
+  }
+
+  if (sessionEnd <= new Date()) {
+    return res.status(400).json({ error: 'End time must be in the future' });
   }
 
   try {
+    await autoCloseExpiredSessions();
+
     const { data: device, error: devErr } = await db
       .from('DEVICES')
       .select('device_ID')
-      .eq('device_ID', device_id)
+      .eq('device_ID', parsedDeviceId)
       .maybeSingle();
 
     if (devErr) throw devErr;
@@ -479,10 +555,27 @@ router.post('/sessions/start', async (req, res) => {
       return res.status(404).json({ error: 'Selected device not found' });
     }
 
+    // Prevent starting a session on a device already occupied by another teacher
+    const { data: deviceConflict, error: conflictErr } = await db
+      .from('SESSIONS')
+      .select('session_ID, teacher_ID, end_time')
+      .eq('device_ID', parsedDeviceId)
+      .eq('status', 1)
+      .neq('teacher_ID', teacherId)
+      .limit(1)
+      .maybeSingle();
+
+    if (conflictErr) throw conflictErr;
+    if (deviceConflict && (!deviceConflict.end_time || new Date(deviceConflict.end_time) > new Date())) {
+      return res.status(409).json({
+        error: 'Selected device is currently in use by another active session'
+      });
+    }
+
     const { data: subject, error: subErr } = await db
       .from('SUBJECT')
       .select('sub_ID, subject_name, semester_ID')
-      .eq('sub_ID', subject_id)
+      .eq('sub_ID', parsedSubjectId)
       .eq('teacher_ID', teacherId)
       .maybeSingle();
 
@@ -502,76 +595,45 @@ router.post('/sessions/start', async (req, res) => {
       return res.status(400).json({ error: 'The selected subject is not linked to a valid semester' });
     }
 
-    const sessionStart = new Date(start_time);
-    const sessionEnd = new Date(end_time);
-    const semesterStart = new Date(`${semester.start_date}T00:00:00`);
-    const semesterEnd = new Date(`${semester.end_date}T23:59:59`);
+    // Compare semester dates safely across IST (+05:30) and UTC servers
+    const startDateStr = String(semester.start_date).slice(0, 10);
+    const endDateStr = String(semester.end_date).slice(0, 10);
+    const semesterStart = new Date(`${startDateStr}T00:00:00.000+05:30`);
+    const semesterEnd = new Date(`${endDateStr}T23:59:59.999Z`);
 
     if (sessionStart < semesterStart || sessionEnd > semesterEnd) {
       return res.status(400).json({
-        error: `Session must be scheduled between ${semester.start_date} and ${semester.end_date}`
+        error: `Session must be scheduled between ${startDateStr} and ${endDateStr}`
       });
     }
 
     const nowIso = new Date().toISOString();
 
     // Auto-close any unclosed sessions for this teacher
-    await db
+    const { error: closePrevErr } = await db
       .from('SESSIONS')
       .update({ status: 0, end_time: nowIso })
       .eq('teacher_ID', teacherId)
       .eq('status', 1);
 
+    if (closePrevErr) throw closePrevErr;
+
     // Insert new session (with fallback if primary key sequence is out of sync)
-    let { data: newSession, error: insertErr } = await db
-      .from('SESSIONS')
-      .insert({
-        teacher_ID: teacherId,
-        device_ID: parseInt(device_id, 10),
-        sub_ID: parseInt(subject_id, 10),
-        start_time,
-        end_time,
-        status: 1
-      })
-      .select()
-      .single();
-
-    // If PostgreSQL sequence is desynchronized, compute next session_ID manually
-    if (insertErr && (insertErr.message?.includes('SESSIONS_pkey') || insertErr.code === '23505')) {
-      console.warn('SESSIONS_pkey collision detected. Calculating next available session_ID manually...');
-      const { data: maxRow } = await db
-        .from('SESSIONS')
-        .select('session_ID')
-        .order('session_ID', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      const nextSessionId = (maxRow?.session_ID || 0) + 1;
-
-      const retryResult = await db
-        .from('SESSIONS')
-        .insert({
-          session_ID: nextSessionId,
-          teacher_ID: teacherId,
-          device_ID: parseInt(device_id, 10),
-          sub_ID: parseInt(subject_id, 10),
-          start_time,
-          end_time,
-          status: 1
-        })
-        .select()
-        .single();
-
-      newSession = retryResult.data;
-      insertErr = retryResult.error;
-    }
+    const { data: newSession, error: insertErr } = await insertWithSeqRecovery('SESSIONS', 'session_ID', {
+      teacher_ID: teacherId,
+      device_ID: parsedDeviceId,
+      sub_ID: parsedSubjectId,
+      start_time: sessionStart.toISOString(),
+      end_time: sessionEnd.toISOString(),
+      status: 1
+    });
 
     if (insertErr) throw insertErr;
 
     res.status(201).json({
       message: 'Instant session started',
       session_id: newSession.session_ID,
-      start_time: nowIso,
+      start_time: newSession.start_time,
       status: 1
     });
   } catch (err) {
@@ -592,7 +654,7 @@ router.get('/sessions/active', async (req, res) => {
 
     const { data: session, error } = await db
       .from('SESSIONS')
-      .select('session_ID, device_ID, start_time, end_time, status, DEVICES(mac_address)')
+      .select('session_ID, device_ID, start_time, end_time, status')
       .eq('teacher_ID', teacherId)
       .eq('status', 1)
       .order('session_ID', { ascending: false })
@@ -606,19 +668,28 @@ router.get('/sessions/active', async (req, res) => {
 
     // Safety check: if session end_time is past, close it immediately
     if (session.end_time && new Date(session.end_time) <= new Date()) {
-      await db
+      const { error: closeErr } = await db
         .from('SESSIONS')
         .update({ status: 0 })
         .eq('session_ID', session.session_ID);
+      if (closeErr) throw closeErr;
       return res.json(null);
     }
 
-    // Count attendees
-    const { count: attendees } = await db
-      .from('ATTENDANCE')
-      .select('*', { count: 'exact', head: true })
-      .eq('session_ID', session.session_ID)
-      .ilike('status', 'present');
+    // Fetch device MAC & count attendees separately (no PostgREST FK dependency)
+    const [deviceRes, attRes] = await Promise.all([
+      session.device_ID
+        ? db.from('DEVICES').select('mac_address').eq('device_ID', session.device_ID).maybeSingle()
+        : Promise.resolve({ data: null, error: null }),
+      db
+        .from('ATTENDANCE')
+        .select('*', { count: 'exact', head: true })
+        .eq('session_ID', session.session_ID)
+        .ilike('status', 'present')
+    ]);
+
+    if (deviceRes.error) throw deviceRes.error;
+    if (attRes.error) throw attRes.error;
 
     res.json({
       session_ID: session.session_ID,
@@ -626,8 +697,8 @@ router.get('/sessions/active', async (req, res) => {
       start_time: session.start_time,
       end_time: session.end_time,
       status: session.status,
-      mac_address: session.DEVICES?.mac_address,
-      attendeesCount: attendees || 0
+      mac_address: deviceRes.data?.mac_address,
+      attendeesCount: attRes.count || 0
     });
   } catch (err) {
     console.error('Fetch Active Session Error:', err.message);
@@ -639,7 +710,11 @@ router.get('/sessions/active', async (req, res) => {
 // 7. END THE SESSION
 // -------------------------------------------------------------
 router.put('/sessions/:id/end', async (req, res) => {
-  const sessionId = parseInt(req.params.id, 10);
+  const sessionId = parsePositiveInt(req.params.id);
+  if (!sessionId) {
+    return res.status(400).json({ error: 'Invalid session ID' });
+  }
+
   const teacherId = req.teacher.id;
   const endIso = new Date().toISOString();
 
